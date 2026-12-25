@@ -1,68 +1,94 @@
 # Idle Engine
 
-Run commands from the repository root. The local claim server accepts `POST /claims/{id}` with an `Idempotency-Key` of 1–128 bytes. It awards 3 gold per elapsed whole clock minute, capped at 60 minutes per claim. A successful claim accounts for the entire window. Reusing a key keeps its original receipt even after more time has elapsed.
+A Go and PostgreSQL proof of concept for offline idle-game reward claiming and crash-recoverable background reward processing, built using the standard library and `pgx/v5`.
 
-## Start a disposable database
+The HTTP service exposes `POST /claims/{id}` with an `Idempotency-Key` header (1–128 bytes). Each claim awards **3 gold per whole elapsed clock minute**, capped at **60 minutes (180 gold)** per claim, and advances the player's reward cursor atomically.
 
-The verification run used PostgreSQL 16 on a private Unix socket. These Bash commands create a fresh cluster and apply the migrations in order.
+## Design Highlights
+
+- **Idempotent claims:** `claims` enforces a composite primary key on `(player_id, request_key)` with `INSERT ... ON CONFLICT DO NOTHING`, ensuring network retries keep the original receipt and never pay twice.
+- **Deadlock-safe row locking:** `creditThroughTx` locks player state using `SELECT ... FOR NO KEY UPDATE`, avoiding lock-upgrade deadlocks against the `FOR KEY SHARE` lock acquired by foreign-key inserts into `claims`.
+- **Crash-recoverable job queue:** Background reward jobs use `FOR UPDATE SKIP LOCKED` backed by a partial index (`WHERE done_at IS NULL`) so balance updates and job completion commit or roll back as a single transaction.
+- **Server-authoritative time:** Payout windows are computed from server timestamps truncated to whole minutes, preventing client clock spoofing.
+- **Production lifecycle defaults:** Explicit `http.Server` timeouts, per-request `context.WithTimeout` deadlines, and graceful `SIGINT`/`SIGTERM` shutdown on the worker.
+
+## Quickstart
+
+Run all commands from the repository root. Start PostgreSQL 17 with Docker Compose and apply the migrations in order:
 
 ```bash
-set -e
-d=$(mktemp -d /tmp/idle-pg.XXXXXX)
-/usr/lib/postgresql/16/bin/initdb -A trust -D "$d/data" > "$d/init.log"
-/usr/lib/postgresql/16/bin/pg_ctl -D "$d/data" -l "$d/server.log" -o "-k $d -h ''" -w start
-export DATABASE_URL="postgresql:///postgres?host=$d"
+export DB_PASSWORD=idle_dev
+docker compose up -d --wait db
+
+export DATABASE_URL="postgres://postgres:${DB_PASSWORD}@127.0.0.1:5433/postgres?sslmode=disable"
 export IDLE_TEST_DATABASE_URL="$DATABASE_URL"
+
 for migration in migrations/*.sql; do
   psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f "$migration"
 done
 ```
 
-For the repository's Postgres 17 Compose service, set `DB_PASSWORD`, run `docker compose up -d --wait db`, and point `DATABASE_URL` at that service on port 5433. Apply the same migration loop once to a fresh database. For a database already on module 04, apply only migrations 003 and 004. Migration 003 initializes existing players at the current minute.
+## Run Tests
 
-## Verify claims and crash recovery
-
-Run against the disposable database with all four migrations applied and no worker polling it.
+Run the full test suite (including race detection and database-backed concurrency/crash-recovery tests) with all migrations applied and no worker polling the database:
 
 ```bash
-export GOCACHE=/tmp/idle-build-cache
 go test -race -count=1 ./...
-go test ./internal/store -run '^TestRewardWorkerRecovery$' -count=1 -v
 go vet ./...
 ```
 
-The concurrency test releases two distinct claim keys for one four-minute window and checks both receipts. One earns 12 and the other earns zero. Replaying a key five minutes later leaves the cursor unchanged. A fresh key earns 15 more.
-
-The worker test enqueues a fixed cutoff, then exits a child process with status 99 between the job update and commit. It reads the pending job, original cursor and zero balance, starts a fresh process, and checks for 12 gold, a completed job and an empty queue. The database-backed verification run produced:
-
-```text
-=== RUN   TestRewardWorkerRecovery
---- PASS: TestRewardWorkerRecovery (0.04s)
-PASS
-```
-
-## Run the HTTP smoke test
-
-In the same shell, start the server and seed a fresh four-minute fixture. The amount depends on server time, so seeding just before a minute boundary can add one more minute before the first request.
+To inspect the crash-recovery test output directly:
 
 ```bash
-go build -o "$d/idle-server" ./cmd/server
-"$d/idle-server" > "$d/http.log" 2>&1 &
-server_pid=$!
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO players (id,gold,rewarded_through) VALUES (501,0,date_trunc('minute',now()) - interval '4 minutes')"
-for attempt in 1 2; do
-  curl -si -X POST -H 'Idempotency-Key: smoke-1' http://127.0.0.1:8080/claims/501
-done
-psql "$DATABASE_URL" -c "SELECT p.gold, c.award FROM players p JOIN claims c ON c.player_id=p.id WHERE p.id=501"
-curl -si -X POST http://127.0.0.1:8080/claims/501
-curl -si -X POST -H 'Idempotency-Key: smoke-1' http://127.0.0.1:8080/claims/nope
-kill "$server_pid"
+go test -v ./internal/store -run '^TestRewardWorkerRecovery$' -count=1
 ```
 
-The live run returned 204 twice, with one receipt for 12 and a balance of 12. Both invalid requests returned 400. To replay the saved request, repeat the curl loop and SELECT while the server is running.
+What the integration tests verify:
 
-## Run the reward worker
+- **Concurrency & idempotency (`TestClaimElapsedConcurrent`):** Fires two concurrent claims with distinct keys against the same 4-minute window, asserting exactly one earns 12 gold and the other records a 0-gold receipt, then checks key replay, sub-minute truncation, stale cutoffs, and the 60-minute cap.
+- **Worker crash recovery (`TestRewardWorkerRecovery`):** Enqueues a reward job and terminates a child process with exit code `99` right before `tx.Commit`. Verifies the database rolled back cleanly (pending job, unchanged cursor, 0 balance), then launches a fresh worker process to confirm the job completes once and drains the queue.
 
-Run `DATABASE_URL="$DATABASE_URL" go run ./cmd/worker` to poll until interrupted. A trusted producer can call `store.EnqueueReward` with a player ID and server-selected cutoff. Each worker locks one pending job, credits through its saved cutoff using the same player lock as HTTP claims, and records completion in one transaction.
+## HTTP Smoke Test
 
-After stopping the worker and server, stop the disposable cluster with `/usr/lib/postgresql/16/bin/pg_ctl -D "$d/data" -m fast -w stop`.
+Start the API server (`127.0.0.1:8080`):
+
+```bash
+go run ./cmd/server
+```
+
+In another terminal (with `DATABASE_URL` exported), seed a player 4 minutes behind the current minute and verify idempotent replays and input validation:
+
+```bash
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c \
+  "INSERT INTO players (id, gold, rewarded_through) VALUES (501, 0, date_trunc('minute', now()) - interval '4 minutes');"
+
+# Both requests return 204 No Content; only the first credits gold
+curl -si -X POST -H 'Idempotency-Key: smoke-1' [http://127.0.0.1:8080/claims/501](http://127.0.0.1:8080/claims/501)
+curl -si -X POST -H 'Idempotency-Key: smoke-1' [http://127.0.0.1:8080/claims/501](http://127.0.0.1:8080/claims/501)
+
+# Verify single receipt and balance
+psql "$DATABASE_URL" -c \
+  "SELECT p.gold, c.award FROM players p JOIN claims c ON c.player_id = p.id WHERE p.id = 501;"
+
+# Invalid requests return 400 Bad Request
+curl -si -X POST [http://127.0.0.1:8080/claims/501](http://127.0.0.1:8080/claims/501)
+curl -si -X POST -H 'Idempotency-Key: smoke-1' [http://127.0.0.1:8080/claims/nope](http://127.0.0.1:8080/claims/nope)
+```
+
+## Background Worker
+
+Start the reward worker to poll `reward_jobs` (draining immediately while pending rows exist, otherwise every 250ms) until interrupted:
+
+```bash
+go run ./cmd/worker
+```
+
+Producers enqueue jobs via `store.EnqueueReward` with a player ID and server-selected cutoff. Each worker locks one pending row with `FOR UPDATE SKIP LOCKED`, credits the player using the same `FOR NO KEY UPDATE` lock as HTTP claims, and marks `done_at` in one transaction.
+
+## Teardown
+
+Stop the container and remove the local data volume for a clean reset:
+
+```bash
+docker compose down -v
+```
