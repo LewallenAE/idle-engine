@@ -1,11 +1,7 @@
 package main
 
-func reward(elapsedMinutes int64) int64 {
-	if elapsedMinutes <= 0 {
-		return 0
-	}
-	if elapsedMinutes > 60 {
-		elapsedMinutes = 60
-	}
-	return elapsedMinutes * 3
+import "idle-engine/internal/reward"
+
+func Reward(elapsedMinutes int64) int64 {
+	return reward.Credits(elapsedMinutes)
 }
